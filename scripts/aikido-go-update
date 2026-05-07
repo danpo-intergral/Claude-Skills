@@ -1,0 +1,386 @@
+#!/bin/bash
+# aikido-go-update — Fetch critical Go service vulnerabilities from Aikido and fix them
+#
+# Usage:
+#   aikido-go-update              # auto-discover critical repos from Aikido API
+#   aikido-go-update <name|path>  # target a single repo directly (skip Aikido discovery)
+
+set -euo pipefail
+
+CLONE_BASE="/home/<YOUR_USER>/IdeaProjects"   # TODO: change <YOUR_USER> to your local username (or any path where repos should be cloned)
+GITLAB_BASE="git@gitlab.com:intergral/fusionreactor/go-services"
+GITLAB_REPO_PREFIX="fusionreactor/go-services"
+AIKIDO_BASE="https://app.aikido.dev"
+AIKIDO_GROUP_ID="13386"
+AIKIDO_COOKIES_FILE="$HOME/.aikido_cookies"
+BRANCH="aikido-security-update"
+
+# Modules that cannot be fetched (private/inaccessible or renamed) — excluded from go get -u
+GO_SKIP_MODULES=(
+    "gitlab.com/intergral/sre/libs/go-core-utils"
+    "github.com/Shopify/sarama"   # renamed to github.com/IBM/sarama; go get -u breaks on path mismatch
+)
+
+# ── colour helpers ───────────────────────────────────────────────────────────
+
+red()    { echo -e "\033[0;31m$*\033[0m" >&2; }
+green()  { echo -e "\033[0;32m$*\033[0m"; }
+yellow() { echo -e "\033[0;33m$*\033[0m"; }
+bold()   { echo -e "\033[1m$*\033[0m"; }
+dim()    { echo -e "\033[2m$*\033[0m"; }
+
+# ── Go toolchain update ──────────────────────────────────────────────────────
+
+ensure_latest_go() {
+    bold "\nChecking Go version..."
+    local current latest
+    current=$(go version 2>/dev/null | awk '{print $3}')
+    latest=$(curl -sf "https://go.dev/VERSION?m=text" | head -1)
+    if [[ -z "$latest" ]]; then
+        yellow "  Could not fetch latest Go version — skipping update."
+        return 0
+    fi
+    if [[ "$current" == "$latest" ]]; then
+        green "  Go is up to date ($current)."
+        return 0
+    fi
+    yellow "  Installed: $current  →  Latest: $latest"
+    local arch os tarball url
+    os=$(uname -s | tr '[:upper:]' '[:lower:]')
+    arch=$(uname -m)
+    [[ "$arch" == "x86_64" ]] && arch="amd64"
+    [[ "$arch" == "aarch64" ]] && arch="arm64"
+    tarball="${latest}.${os}-${arch}.tar.gz"
+    url="https://dl.google.com/go/${tarball}"
+    echo "  Downloading $url..."
+    curl -fL "$url" -o "/tmp/${tarball}"
+    echo "  Installing to /usr/local/go (requires sudo)..."
+    sudo rm -rf /usr/local/go
+    sudo tar -C /usr/local -xzf "/tmp/${tarball}"
+    rm -f "/tmp/${tarball}"
+    green "  Go updated to $latest."
+}
+
+ensure_latest_go
+
+ask_yn() {
+    local prompt="$1" default="${2:-n}"
+    local hint="[y/N]"; [[ "$default" == "y" ]] && hint="[Y/n]"
+    while true; do
+        read -r -p "$prompt $hint: " ans
+        ans="${ans:-$default}"
+        case "${ans,,}" in
+            y|yes) return 0 ;;
+            n|no)  return 1 ;;
+            *) echo "Please answer y or n." ;;
+        esac
+    done
+}
+
+# ── usage ────────────────────────────────────────────────────────────────────
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    bold "aikido-go-update — Update Go deps for Aikido critical security issues"
+    echo ""
+    echo "Usage:"
+    echo "  aikido-go-update              Auto-discover affected repos from Aikido"
+    echo "  aikido-go-update <name>       Target one repo by name in $CLONE_BASE/"
+    echo "  aikido-go-update <path>       Target a local path directly"
+    echo ""
+    echo "Auth: on first run the script opens Aikido in your browser and guides"
+    echo "you to copy a Bearer token from DevTools → Network tab."
+    echo "The token is cached in ~/.aikido_token and reused until it expires."
+    exit 0
+fi
+
+# ════════════════════════════════════════════════════════════════════════════
+# MODE: single repo (bypass Aikido discovery)
+# ════════════════════════════════════════════════════════════════════════════
+
+if [[ $# -gt 0 ]]; then
+    MANUAL_TARGET="$1"
+    AIKIDO_REPOS=()  # signals single-repo mode below
+else
+    MANUAL_TARGET=""
+fi
+
+# ════════════════════════════════════════════════════════════════════════════
+# AIKIDO DISCOVERY (only when no manual target given)
+# ════════════════════════════════════════════════════════════════════════════
+
+if [[ -z "$MANUAL_TARGET" ]]; then
+
+    # ── step 0 & 1: authenticate via browser token ───────────────────────────
+
+    AIKIDO_TOKEN_FILE="$HOME/.aikido_token"
+    AIKIDO_TOKEN=""
+
+    # Extract -b '...' cookie value from a pasted curl command
+    _extract_cookies() {
+        python3 -c "
+import sys, re
+text = sys.stdin.read()
+m = re.search(r\"-b '([^']+)'\", text) or re.search(r'-b \"([^\"]+)\"', text)
+if m: print(m.group(1))
+"
+    }
+
+    # Ping repos endpoint to validate cookies
+    _cookies_valid() {
+        [[ ! -f "$AIKIDO_COOKIES_FILE" ]] && return 1
+        local c; c=$(cat "$AIKIDO_COOKIES_FILE")
+        [[ -z "$c" ]] && return 1
+        local code
+        code=$(curl -s -o /dev/null -w "%{http_code}" \
+            -b "$c" \
+            -H "x-cph: 1" \
+            -H "x-group-id: $AIKIDO_GROUP_ID" \
+            -H "accept: application/json, text/plain, */*" \
+            "$AIKIDO_BASE/api/scm_integrations/repos/listIntegrationRepos?per_page=1&return_active_only=1")
+        [[ "$code" == "200" ]]
+    }
+
+    bold "\nAuthenticating with Aikido..."
+
+    if _cookies_valid; then
+        AIKIDO_COOKIES=$(cat "$AIKIDO_COOKIES_FILE")
+        green "Using cached session."
+    else
+        [[ -f "$AIKIDO_COOKIES_FILE" ]] && yellow "Cached session expired — need fresh cookies."
+        echo ""
+        echo "Opening Aikido in your browser. Once the page loads and you are logged in:"
+        echo ""
+        echo "  1. Press F12 → Network tab"
+        echo "  2. Reload the page (F5) so requests appear"
+        echo "  3. Right-click any request to app.aikido.dev in the list"
+        echo "  4. Copy → Copy as cURL"
+        echo "  5. Paste the entire curl command below, then press Enter twice"
+        echo ""
+        xdg-open "$AIKIDO_BASE/repositories" 2>/dev/null || true
+
+        echo "Paste curl command (press Enter twice when done):"
+        curl_input=""
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && break
+            curl_input+="$line"$'\n'
+        done
+        [[ -z "$curl_input" ]] && { red "Nothing pasted — exiting."; exit 1; }
+
+        cookies=$(echo "$curl_input" | _extract_cookies)
+        if [[ -z "$cookies" ]]; then
+            red "Could not find -b '...' in the pasted command. Use Copy → Copy as cURL (not Copy as fetch)."
+            exit 1
+        fi
+
+        echo "Validating..."
+        http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+            -b "$cookies" \
+            -H "x-cph: 1" \
+            -H "x-group-id: $AIKIDO_GROUP_ID" \
+            -H "accept: application/json, text/plain, */*" \
+            "$AIKIDO_BASE/api/scm_integrations/repos/listIntegrationRepos?per_page=1&return_active_only=1")
+        if [[ "$http_code" == "200" ]]; then
+            green "Cookies accepted."
+            echo "$cookies" > "$AIKIDO_COOKIES_FILE"
+            chmod 600 "$AIKIDO_COOKIES_FILE"
+            AIKIDO_COOKIES="$cookies"
+        else
+            red "Cookies rejected (HTTP $http_code) — session may have expired. Log in again and retry."
+            exit 1
+        fi
+    fi
+
+    # ── step 2 & 3: fetch repos with critical issues ──────────────────────────
+
+    bold "\nFetching critical repos from Aikido..."
+
+    RESPONSE=$(curl -sf \
+        -b "$AIKIDO_COOKIES" \
+        -H "x-cph: 1" \
+        -H "x-group-id: $AIKIDO_GROUP_ID" \
+        -H "accept: application/json, text/plain, */*" \
+        "$AIKIDO_BASE/api/scm_integrations/repos/listIntegrationRepos?filter_search_term=fusionreactor%2Fgo-services&include_issue_counts_by_severity=true&sort_by_column=issue_count_weighted&sort_by_direction=desc&page=0&per_page=100&return_active_only=1&inactive_only=false&archived_only=false") || {
+        red "Failed to fetch repos. Session may have expired — delete ~/.aikido_cookies and retry."
+        exit 1
+    }
+
+    mapfile -t AIKIDO_REPOS < <(echo "$RESPONSE" | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception as e:
+    print('JSON parse error:', e, file=sys.stderr); sys.exit(1)
+
+repos_list = data if isinstance(data, list) else data.get('integration_repos', data.get('repos', data.get('repositories', data.get('data', data.get('results', [])))))
+results = []
+for repo in repos_list:
+    url = repo.get('scm_repo_url', '')
+    name = url.rstrip('/').split('/')[-1].removesuffix('.git') if url else repo.get('scm_repo_name', repo.get('name', ''))
+    if not name: continue
+    critical = repo.get('open_critical_issues', 0) or 0
+    if critical > 0:
+        results.append(name)
+for r in sorted(set(results)): print(r)
+")
+
+    if [[ ${#AIKIDO_REPOS[@]} -eq 0 ]]; then
+        green "\nNo repos with critical issues found in $GITLAB_REPO_PREFIX."
+        green "Your services are clean!"
+        exit 0
+    fi
+
+    bold "\nCritical Aikido issues found in ${#AIKIDO_REPOS[@]} service(s):"
+    for i in "${!AIKIDO_REPOS[@]}"; do
+        echo "  $((i+1)). ${AIKIDO_REPOS[$i]}"
+    done
+    echo ""
+
+fi
+
+# ════════════════════════════════════════════════════════════════════════════
+# BUILD WORK LIST
+# ════════════════════════════════════════════════════════════════════════════
+
+if [[ -n "$MANUAL_TARGET" ]]; then
+    WORK_LIST=("$MANUAL_TARGET")
+else
+    WORK_LIST=("${AIKIDO_REPOS[@]}")
+fi
+
+# ════════════════════════════════════════════════════════════════════════════
+# PER-REPO LOOP
+# ════════════════════════════════════════════════════════════════════════════
+
+update_repo() {
+    local ARG="$1"
+    local PROJECT_DIR PROJECT_NAME
+
+    # ── resolve directory ────────────────────────────────────────────────────
+
+    if [[ "$ARG" == /* || "$ARG" == ./* || "$ARG" == ../* ]]; then
+        PROJECT_DIR="$(realpath "$ARG")"
+        PROJECT_NAME="$(basename "$PROJECT_DIR")"
+        if [[ ! -d "$PROJECT_DIR" ]]; then
+            red "Directory not found: $PROJECT_DIR — skipping."
+            return 1
+        fi
+    else
+        PROJECT_NAME="$ARG"
+        PROJECT_DIR="$CLONE_BASE/$PROJECT_NAME"
+
+        if [[ ! -d "$PROJECT_DIR" ]]; then
+            yellow "  $PROJECT_NAME not found at $PROJECT_DIR"
+            if ask_yn "  Clone from GitLab?"; then
+                git clone "$GITLAB_BASE/$PROJECT_NAME.git" "$PROJECT_DIR"
+                green "  Cloned."
+            else
+                yellow "  Skipping $PROJECT_NAME."
+                return 0
+            fi
+        fi
+    fi
+
+    bold "\n┌─ $PROJECT_NAME"
+    echo "│  $PROJECT_DIR"
+
+    # ── validate ─────────────────────────────────────────────────────────────
+
+    cd "$PROJECT_DIR"
+
+    if [[ ! -f "go.mod" ]]; then
+        yellow "│  No go.mod found — skipping (not a Go module root)."
+        return 0
+    fi
+
+    mapfile -t GOMOD_DIRS < <(find . -name "go.mod" -not -path "*/vendor/*" -exec dirname {} \; | sort)
+    echo "│  Found ${#GOMOD_DIRS[@]} go.mod file(s)"
+
+    # ── reset to default branch so we always update from a clean base ─────────
+
+    DEFAULT_BRANCH=$(git remote show origin 2>/dev/null | grep 'HEAD branch' | awk '{print $NF}')
+    [[ -z "$DEFAULT_BRANCH" || "$DEFAULT_BRANCH" == "(unknown)" ]] && DEFAULT_BRANCH="main"
+    dim "│  Resetting to origin/$DEFAULT_BRANCH..."
+    git fetch origin "$DEFAULT_BRANCH" 2>&1 | sed 's/^/│    /' || true
+    git checkout "$DEFAULT_BRANCH" 2>&1 | sed 's/^/│    /' || true
+    git reset --hard "origin/$DEFAULT_BRANCH" 2>&1 | sed 's/^/│    /' || true
+
+    # ── update deps ──────────────────────────────────────────────────────────
+
+    echo "│  Updating dependencies..."
+    for dir in "${GOMOD_DIRS[@]}"; do
+        dim "│    → $dir"
+        (
+            cd "$dir"
+            go list -m -f '{{if not .Main}}{{.Path}}{{end}}' all 2>/dev/null \
+                | grep -vF "$(printf '%s\n' "${GO_SKIP_MODULES[@]}")" \
+                | xargs -r go get -u 2>&1 | sed 's/^/│      /' || true
+            go mod tidy 2>&1 | sed 's/^/│      /' || true
+        )
+    done
+
+    # ── check for changes ────────────────────────────────────────────────────
+
+    CHANGED_FILES=$(find . -name "go.mod" -o -name "go.sum" | grep -v vendor | xargs git diff --name-only HEAD -- 2>/dev/null || true)
+
+    if [[ -z "$CHANGED_FILES" ]]; then
+        yellow "│  No changes to go.mod/go.sum — already up to date."
+        echo "└─ done"
+        return 0
+    fi
+
+    echo "│  Changed:"
+    echo "$CHANGED_FILES" | sed 's/^/│    /'
+
+    # ── branch & commit ──────────────────────────────────────────────────────
+
+    git checkout -B "$BRANCH"
+    find . -name "go.mod" -o -name "go.sum" | grep -v vendor | xargs git add
+    git commit -m "security: update go dependencies (Aikido)"
+    green "│  Committed on branch '$BRANCH'."
+
+    # ── MR prompt (before push, so we include the options in one git push) ────
+
+    echo "└─"
+    CREATE_MR=false
+    if ask_yn "Create GitLab MR for '$PROJECT_NAME'?"; then
+        CREATE_MR=true
+    fi
+
+    # ── GitLab username for MR assignment ────────────────────────────────────
+
+    GL_USER=""
+    [[ "$CREATE_MR" == "true" ]] && GL_USER=$(git config user.name 2>/dev/null || echo "")
+
+    # ── push (with optional MR push options — uses SSH key, no token needed) ─
+
+    if [[ "$CREATE_MR" == "true" ]]; then
+        PUSH_OPTS=(
+            --force origin "$BRANCH"
+            -o merge_request.create
+            -o "merge_request.target=$DEFAULT_BRANCH"
+            -o "merge_request.title=security: Update Go dependencies (Aikido)"
+            -o "merge_request.label=security"
+        )
+        [[ -n "$GL_USER" ]] && PUSH_OPTS+=(-o "merge_request.assign=$GL_USER")
+
+        git push "${PUSH_OPTS[@]}"
+        green "  Force-pushed and MR created/updated via SSH."
+    else
+        git push --force origin "$BRANCH"
+        green "  Force-pushed to origin/$BRANCH."
+    fi
+}
+
+# ── run the loop ─────────────────────────────────────────────────────────────
+
+TOTAL=${#WORK_LIST[@]}
+DONE=0
+
+for REPO in "${WORK_LIST[@]}"; do
+    DONE=$((DONE + 1))
+    bold "\n[$DONE/$TOTAL] Processing: $REPO"
+    update_repo "$REPO" || true
+done
+
+echo ""
+green "All done. Processed $DONE repo(s)."
